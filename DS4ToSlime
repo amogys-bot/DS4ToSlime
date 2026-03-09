@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+"""
+DS4 → SlimeVR UDP Tracker GUI
+pip install hidapi
+python ds4_slimevr_gui.py
+"""
+
+import hid, struct, socket, threading, time, math, tkinter as tk
+import json
+try:
+    import websocket  # pip install websocket-client
+    HAS_WEBSOCKET = True
+except ImportError:
+    HAS_WEBSOCKET = False
+from tkinter import ttk
+from collections import deque
+
+# ──────────────────────────────────────────────────────────────────────────────
+# DS4 constants
+DS4_VENDOR     = 0x054C
+DS4_PRODUCT_V1 = 0x05C4
+DS4_PRODUCT_V2 = 0x09CC
+DS4_GYRO_SCALE  = math.radians(2000.0 / 32768.0)
+DS4_ACCEL_SCALE = (8.0 / 32768.0) * 9.81
+
+# SlimeVR UDP
+SLIMEVR_HOST = "127.0.0.1"
+SLIMEVR_PORT = 6969
+PACKET_HEARTBEAT = 0
+PACKET_ROTATION  = 1
+PACKET_HANDSHAKE = 3
+PACKET_ACCEL     = 4
+PACKET_PING_PONG = 10
+BOARD_SLIMEVR = 13
+IMU_MPU6500   = 1
+MCU_ESP8266   = 1
+
+# UI colors (SlimeVR Wrangler style)
+BG       = "#1a1a2e"
+BG2      = "#16213e"
+CARD_BG  = "#0f3460"
+ACC1     = "#e94560"   # red accent
+ACC2     = "#533483"   # purple
+TEAL     = "#00b4d8"
+TEXT     = "#e0e0e0"
+SUBTEXT  = "#a0a0b0"
+GREEN    = "#4caf50"
+ORANGE   = "#ff9800"
+RED      = "#f44336"
+
+CARD_COLORS = ["#7c3aed", "#ea580c"]  # purple / orange per card
+
+# Mount rotation presets (axis remapping only — no angle offset)
+MOUNT_OPTIONS = ["0° (лицом вперёд)", "90° (повёрнут вправо)",
+                 "180° (лицом назад)", "270° (повёрнут влево)", "Перевёрнут"]
+
+# ──────────────────────────────────────────────────────────────────────────────
+class MadgwickAHRS:
+    def __init__(self, beta=0.1, rate=100.0):
+        self.beta      = beta
+        self.dt        = 1.0 / rate
+        self.q         = [1.0, 0.0, 0.0, 0.0]
+        # Internal accel low-pass — prevents high beta from amplifying accel noise
+        self._accel_lp = [0.0, 0.0, 0.0]
+        self.accel_alpha = 0.1   # 0.05=very smooth, 0.2=less smooth
+
+    def update(self, gx, gy, gz, ax, ay, az):
+        # Smooth accel before fusion — key fix for high-beta shaking
+        a = self.accel_alpha
+        self._accel_lp[0] = a*ax + (1-a)*self._accel_lp[0]
+        self._accel_lp[1] = a*ay + (1-a)*self._accel_lp[1]
+        self._accel_lp[2] = a*az + (1-a)*self._accel_lp[2]
+        ax, ay, az = self._accel_lp
+
+        q1,q2,q3,q4 = self.q
+        n = math.sqrt(ax*ax+ay*ay+az*az)
+        if n < 1e-10: return
+        ax/=n; ay/=n; az/=n
+        _2q1=2*q1;_2q2=2*q2;_2q3=2*q3;_2q4=2*q4
+        _4q1=4*q1;_4q2=4*q2;_4q3=4*q3
+        _8q2=8*q2;_8q3=8*q3
+        q1q1=q1*q1;q2q2=q2*q2;q3q3=q3*q3;q4q4=q4*q4
+        s1=_4q1*q3q3+_2q3*ax+_4q1*q2q2-_2q2*ay
+        s2=_4q2*q4q4-_2q4*ax+4*q1q1*q2-_2q1*ay-_4q2+_8q2*q2q2+_8q2*q3q3+_4q2*az
+        s3=4*q1q1*q3+_2q1*ax+_4q3*q4q4-_2q4*ay-_4q3+_8q3*q2q2+_8q3*q3q3+_4q3*az
+        s4=4*q2q2*q4-_2q2*ax+4*q3q3*q4-_2q3*ay
+        n=math.sqrt(s1*s1+s2*s2+s3*s3+s4*s4)
+        if n<1e-10: return
+        s1/=n;s2/=n;s3/=n;s4/=n
+        dq1=0.5*(-q2*gx-q3*gy-q4*gz)-self.beta*s1
+        dq2=0.5*(q1*gx+q3*gz-q4*gy)-self.beta*s2
+        dq3=0.5*(q1*gy-q2*gz+q4*gx)-self.beta*s3
+        dq4=0.5*(q1*gz+q2*gy-q3*gx)-self.beta*s4
+        q1+=dq1*self.dt;q2+=dq2*self.dt;q3+=dq3*self.dt;q4+=dq4*self.dt
+        n=math.sqrt(q1*q1+q2*q2+q3*q3+q4*q4)
+        self.q=[q1/n,q2/n,q3/n,q4/n]
+
+    def reset(self):
+        self.q=[1.0,0.0,0.0,0.0]
+        self._accel_lp=[0.0,0.0,0.0]
+
+    def get(self):
+        return tuple(self.q)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+class DS4Device:
+    """One DS4 controller reader with calibration & filtering."""
+
+    DEAD  = 120
+    SOFT  = 220
+    ALPHA = 0.04
+
+    def __init__(self, path, mac_suffix):
+        self.path       = path
+        self.mac        = bytes([0xD5,0x4C,0x00,0x00,0x00,mac_suffix])
+        self.device     = None
+        self.gyro       = (0.0,0.0,0.0)
+        self.accel      = (0.0,0.0,0.0)
+        self.raw_gyro   = (0,0,0)
+        self.connected  = False
+        self.mount      = 0          # index in MOUNT_OPTIONS
+        self._lock      = threading.Lock()
+        self._running   = False
+        self._lp        = [0.0,0.0,0.0]
+        self._bias      = [0.0,0.0,0.0]
+        self.calib_prog = 0.0        # 0..1
+        self.calib_done = False
+        self.last_read_ms = 0
+        self._rumble_q  = deque(maxlen=4)
+
+    def open(self):
+        self.device = hid.device()
+        self.device.open_path(self.path)
+        self.device.set_nonblocking(False)
+        self.connected = True
+
+    def close(self):
+        self._running = False
+        if self.device:
+            try: self.device.close()
+            except: pass
+        self.connected = False
+
+    def calibrate(self, seconds=10, on_done=None):
+        """
+        Non-blocking calibration — samples raw_gyro from the running read_loop.
+        Does NOT touch device.read() itself, so read_loop keeps running normally.
+        on_done: optional callback(ahrs) called after calibration to reset fusion.
+        """
+        self.calib_done = False
+        self.calib_prog = 0.0
+        samples = []
+        t0 = time.time()
+        last_sample = (0, 0, 0)
+
+        while time.time() - t0 < seconds:
+            with self._lock:
+                rg = self.raw_gyro   # set by read_loop every frame
+            # Only append if we got a new sample (raw_gyro changed)
+            if rg != last_sample:
+                samples.append(rg)
+                last_sample = rg
+            self.calib_prog = (time.time() - t0) / seconds
+            time.sleep(0.005)   # 200 Hz polling of already-read data
+
+        if samples:
+            self._bias = [
+                sum(s[0] for s in samples) / len(samples),
+                sum(s[1] for s in samples) / len(samples),
+                sum(s[2] for s in samples) / len(samples),
+            ]
+        # Reset low-pass filter so stale values don't linger
+        self._lp = [0.0, 0.0, 0.0]
+        self.calib_prog = 1.0
+        self.calib_done = True
+
+        # Reset AHRS so tracker doesn't freeze after calib
+        if on_done:
+            on_done()
+
+    def _keepalive(self):
+        """Send a no-op output report to prevent DS4 Bluetooth sleep."""
+        if not self.device: return
+        try:
+            import zlib
+            report = bytearray(79)
+            report[0] = 0x11; report[1] = 0x80; report[3] = 0x0F
+            # rumble = 0, LED unchanged (bytes 6,7 = 0)
+            crc = zlib.crc32(bytes([0xA2]) + bytes(report[:-4])) & 0xFFFFFFFF
+            report[-4] = crc & 0xFF; report[-3] = (crc>>8) & 0xFF
+            report[-2] = (crc>>16) & 0xFF; report[-1] = (crc>>24) & 0xFF
+            self.device.write(bytes(report))
+        except: pass
+
+    def read_loop(self):
+        self._running = True
+        last_keepalive = time.time()
+        KEEPALIVE_INTERVAL = 3.0   # send keepalive every 3 seconds
+
+        while self._running:
+            # Send rumble if queued
+            while self._rumble_q:
+                large, small = self._rumble_q.popleft()
+                self._do_rumble(large, small)
+
+            # Keepalive to prevent Bluetooth sleep
+            now = time.time()
+            if now - last_keepalive >= KEEPALIVE_INTERVAL:
+                self._keepalive()
+                last_keepalive = now
+
+            try:
+                data = self.device.read(128)
+            except Exception as e:
+                self.connected = False
+                break
+
+            if not data or data[0]!=0x11 or len(data)<27:
+                continue
+
+            self.last_read_ms = int(time.time()*1000)
+            gx,gy,gz = struct.unpack_from('<hhh', bytes(data), 15)
+            ax,ay,az = struct.unpack_from('<hhh', bytes(data), 21)
+
+            with self._lock:
+                self.raw_gyro = (gx,gy,gz)
+
+            # Subtract bias
+            gx -= self._bias[0]; gy -= self._bias[1]; gz -= self._bias[2]
+
+            # Low-pass filter
+            a = self.ALPHA
+            self._lp[0] = a*gx + (1-a)*self._lp[0]
+            self._lp[1] = a*gy + (1-a)*self._lp[1]
+            self._lp[2] = a*gz + (1-a)*self._lp[2]
+
+            mag = math.sqrt(sum(v*v for v in self._lp))
+            if mag < self.DEAD:
+                lgx=lgy=lgz=0.0
+            elif mag < self.SOFT:
+                f=(mag-self.DEAD)/(self.SOFT-self.DEAD)
+                lgx,lgy,lgz=self._lp[0]*f,self._lp[1]*f,self._lp[2]*f
+            else:
+                lgx,lgy,lgz=self._lp
+
+            # Axis remap by mount
+            rgx,rgy,rgz,rax,ray,raz = self._remap(lgx,lgy,lgz,ax,ay,az)
+
+            with self._lock:
+                self.gyro  = (rgx*DS4_GYRO_SCALE, rgy*DS4_GYRO_SCALE, rgz*DS4_GYRO_SCALE)
+                self.accel = (rax*DS4_ACCEL_SCALE, ray*DS4_ACCEL_SCALE, raz*DS4_ACCEL_SCALE)
+
+    def _remap(self, gx,gy,gz,ax,ay,az):
+        m = self.mount
+        if   m==0: return  gx, -gz,  gy,  ax, -az,  ay   # 0°
+        elif m==1: return  gz, -gx,  gy,  az, -ax,  ay   # 90° right
+        elif m==2: return -gx,  gz,  gy, -ax,  az,  ay   # 180°
+        elif m==3: return -gz,  gx,  gy, -az,  ax,  ay   # 270° left
+        else:      return  gx,  gz, -gy,  ax,  az, -ay   # flipped
+
+    def _do_rumble(self, large, small):
+        if not self.device: return
+        try:
+            import zlib
+            report = bytearray(79)
+            report[0]=0x11; report[1]=0x80; report[3]=0x0F
+            report[6]=small; report[7]=large
+            crc=zlib.crc32(bytes([0xA2])+bytes(report[:-4]))&0xFFFFFFFF
+            report[-4]=crc&0xFF; report[-3]=(crc>>8)&0xFF
+            report[-2]=(crc>>16)&0xFF; report[-1]=(crc>>24)&0xFF
+            self.device.write(bytes(report))
+        except: pass
+
+    def rumble(self, large=200, small=100, duration=0.3):
+        self._rumble_q.append((large, small))
+        def stop():
+            time.sleep(duration)
+            self._rumble_q.append((0,0))
+        threading.Thread(target=stop, daemon=True).start()
+
+    def get(self):
+        with self._lock:
+            return self.gyro, self.accel
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+class PhoneIMU:
+    def __init__(self):
+        self._lock     = threading.Lock()
+        self.connected = False
+        self.ip        = "192.168.1.100"
+        self.port      = 8080
+        self._gyro  = [0.0, 0.0, 0.0]
+        self._accel = [0.0, 0.0, 0.0]
+        self._mag   = [0.0, 0.0, 0.0]
+        self.mag_yaw = None
+        self._ws_list = []
+
+    def _connect_sensor(self, sensor_type, callback):
+        if not HAS_WEBSOCKET:
+            return None
+        url = "ws://{}:{}/sensor/connect?type={}".format(self.ip, self.port, sensor_type)
+        def on_msg(ws, msg):
+            try:
+                d = json.loads(msg)
+                v = d.get("values", [])
+                if len(v) >= 3:
+                    callback(v)
+            except:
+                pass
+        def on_err(ws, err):
+            self.connected = False
+        def on_close(ws, *a):
+            self.connected = False
+        def on_open(ws):
+            self.connected = True
+        ws = websocket.WebSocketApp(url,
+            on_message=on_msg, on_error=on_err,
+            on_close=on_close, on_open=on_open)
+        t = threading.Thread(target=ws.run_forever, daemon=True)
+        t.start()
+        return ws
+
+    def _on_gyro(self, v):
+        with self._lock:
+            self._gyro = [v[0], v[1], v[2]]
+
+    def _on_accel(self, v):
+        with self._lock:
+            self._accel = [v[0], v[1], v[2]]
+        self._update_yaw()
+
+    def _on_mag(self, v):
+        with self._lock:
+            self._mag = [v[0], v[1], v[2]]
+        self._update_yaw()
+
+    def _update_yaw(self):
+        with self._lock:
+            ax, ay, az = self._accel
+            mx, my, mz = self._mag
+        an = math.sqrt(ax*ax + ay*ay + az*az)
+        if an < 0.1:
+            return
+        ax /= an; ay /= an; az /= an
+        roll  = math.atan2(ay, az)
+        pitch = math.atan2(-ax, math.sqrt(ay*ay + az*az))
+        cr = math.cos(roll);  sr = math.sin(roll)
+        cp = math.cos(pitch); sp = math.sin(pitch)
+        hx = mx*cp + my*sr*sp + mz*cr*sp
+        hy = my*cr - mz*sr
+        with self._lock:
+            self.mag_yaw = math.atan2(-hy, hx)
+
+    def start(self, ip, port=8080):
+        if not HAS_WEBSOCKET:
+            return False
+        self.ip = ip; self.port = port
+        self._ws_list = [
+            self._connect_sensor("android.sensor.gyroscope",      self._on_gyro),
+            self._connect_sensor("android.sensor.accelerometer",  self._on_accel),
+            self._connect_sensor("android.sensor.magnetic_field", self._on_mag),
+        ]
+        return True
+
+    def stop(self):
+        for ws in self._ws_list:
+            if ws:
+                try: ws.close()
+                except: pass
+        self.connected = False
+
+    def get_mag_yaw(self):
+        with self._lock:
+            return self.mag_yaw
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+class SlimeVRTracker:
+    def __init__(self, ds4: DS4Device, index: int):
+        self.ds4       = ds4
+        self.index     = index
+        self.addr      = (SLIMEVR_HOST, SLIMEVR_PORT)
+        self.sock      = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(0.1)
+        self.pkt_num   = 0
+        self.connected = False
+        self._running  = False
+        self.ahrs      = MadgwickAHRS(beta=0.1, rate=100.0)
+        self.quat      = (1.0,0.0,0.0,0.0)
+        self.latency_ms= 0
+        self._ping_sent= 0.0
+        self.phone     = None   # PhoneIMU instance
+
+    def _pack(self, ptype, payload):
+        self.pkt_num+=1
+        return struct.pack('>IQ', ptype, self.pkt_num)+payload
+
+    def _handshake(self):
+        fw=b"DS4-SlimeVR\x00"
+        p=struct.pack('>IIIII',BOARD_SLIMEVR,IMU_MPU6500,MCU_ESP8266,0,0)
+        p+=struct.pack('>II',0,8)+fw+self.ds4.mac
+        self.sock.sendto(self._pack(PACKET_HANDSHAKE,p),self.addr)
+
+    def _recv_loop(self):
+        while self._running:
+            try:
+                data,_=self.sock.recvfrom(256)
+                if len(data)<4: continue
+                pt=struct.unpack_from('>I',data,0)[0]
+                if pt==PACKET_HEARTBEAT and not self.connected:
+                    self.connected=True
+                    self.ds4.rumble(150,80,0.2)
+                elif pt==PACKET_PING_PONG:
+                    self.latency_ms=int((time.time()-self._ping_sent)*1000)
+                    self.sock.sendto(data,self.addr)
+            except socket.timeout: pass
+            except: pass
+
+    @staticmethod
+    def _quat_to_yaw(w, x, y, z):
+        return math.atan2(2*(w*y + x*z), 1 - 2*(y*y + z*z))
+
+    @staticmethod
+    def _correct_yaw(q, err, strength):
+        half = -err * strength * 0.5
+        dw = math.cos(half)
+        dy = math.sin(half)
+        w,x,y,z = q
+        nw = dw*w - dy*y
+        nx = dw*x - dy*z
+        ny = dw*y + dy*w
+        nz = dw*z + dy*x
+        n = math.sqrt(nw*nw + nx*nx + ny*ny + nz*nz)
+        return [nw/n, nx/n, ny/n, nz/n]
+
+    def run(self):
+        self._running=True
+        threading.Thread(target=self._recv_loop,daemon=True).start()
+        self._handshake()
+        last_ping=time.time(); last_hs=time.time()
+
+        # ── Yaw drift correction state ────────────────────────────────────────
+        still_since  = time.time()
+        locked_yaw   = None
+        still_secs   = 0.0          # how long we've been still
+        # Thresholds
+        STILL_GYR    = 0.012        # rad/s — "not moving" threshold
+        CORR_MIN     = 0.002        # correction strength when just became still
+        CORR_MAX     = 0.025        # max correction strength (after 10s still)
+        CORR_RAMP    = 10.0         # seconds to ramp from min to max
+        # Velocity decay — kills ultra-slow gyro drift before AHRS sees it
+        DECAY_THRESH = 0.008        # rad/s below this → treat as zero
+        DECAY_ALPHA  = 0.92         # low-pass on slow gyro (keep real moves)
+        _gyro_lp     = [0.0, 0.0, 0.0]
+        # Phone
+        CORR_PHONE   = 0.02
+
+        while self._running:
+            t0=time.perf_counter()
+            gyro,accel=self.ds4.get()
+            gx,gy,gz=gyro; ax,ay,az=accel
+
+            # ── Velocity decay: suppress ultra-slow drift on all axes ──────
+            _gyro_lp[0] = DECAY_ALPHA*_gyro_lp[0] + (1-DECAY_ALPHA)*gx
+            _gyro_lp[1] = DECAY_ALPHA*_gyro_lp[1] + (1-DECAY_ALPHA)*gy
+            _gyro_lp[2] = DECAY_ALPHA*_gyro_lp[2] + (1-DECAY_ALPHA)*gz
+            for i,(g,lp) in enumerate(zip([gx,gy,gz],_gyro_lp)):
+                residual = g - lp
+                if abs(residual) < DECAY_THRESH:
+                    [gx,gy,gz][i] if False else None  # just reference
+            # Rebuild cleaned gyro
+            def _clean(g, lp):
+                r = g - lp
+                return g if abs(r) >= DECAY_THRESH else lp
+            gx = _clean(gx, _gyro_lp[0])
+            gy = _clean(gy, _gyro_lp[1])
+            gz = _clean(gz, _gyro_lp[2])
+
+            self.ahrs.update(gx,gy,gz,ax,ay,az)
+            q=list(self.ahrs.get())
+            now=time.time()
+            gyr_mag=math.sqrt(gx*gx+gy*gy+gz*gz)
+
+            # ── Phone magnetometer yaw correction (best) ──────────────────
+            phone_yaw = self.phone.get_mag_yaw() if self.phone else None
+            if phone_yaw is not None and self.phone and self.phone.connected:
+                cur = self._quat_to_yaw(*q)
+                err = cur - phone_yaw
+                while err >  math.pi: err -= 2*math.pi
+                while err < -math.pi: err += 2*math.pi
+                if abs(err) > 0.002:
+                    q = self._correct_yaw(q, err, CORR_PHONE)
+                    self.ahrs.q = q
+            else:
+                # ── Adaptive still-lock (ramping strength) ────────────────
+                if gyr_mag > STILL_GYR:
+                    still_since = now
+                    still_secs  = 0.0
+                    locked_yaw  = None
+                else:
+                    still_secs = now - still_since
+                    if still_secs >= 1.5:
+                        if locked_yaw is None:
+                            locked_yaw = self._quat_to_yaw(*q)
+                        else:
+                            cur = self._quat_to_yaw(*q)
+                            err = cur - locked_yaw
+                            while err >  math.pi: err -= 2*math.pi
+                            while err < -math.pi: err += 2*math.pi
+                            if abs(err) > 0.0005:
+                                # Ramp correction: stronger the longer we stand still
+                                t_ratio = min(1.0, (still_secs - 1.5) / CORR_RAMP)
+                                corr = CORR_MIN + t_ratio * (CORR_MAX - CORR_MIN)
+                                q = self._correct_yaw(q, err, corr)
+                                self.ahrs.q = q
+
+            w,x,y,z=q
+            w=round(w,4);x=round(x,4);y=round(y,4);z=round(z,4)
+            self.quat=(w,x,y,z)
+            try:
+                self.sock.sendto(self._pack(PACKET_ROTATION,struct.pack('>ffff',x,y,z,w)),self.addr)
+                self.sock.sendto(self._pack(PACKET_ACCEL,struct.pack('>fff',ax/9.81,ay/9.81,az/9.81)),self.addr)
+            except: pass
+            if now-last_ping>2.0:
+                self._ping_sent=now
+                self.sock.sendto(self._pack(PACKET_PING_PONG,struct.pack('>I',self.pkt_num&0xFFFFFFFF)),self.addr)
+                last_ping=now
+            if not self.connected and now-last_hs>3.0:
+                self._handshake(); last_hs=now
+            e=time.perf_counter()-t0
+            s=0.01-e
+            if s>0: time.sleep(s)
+
+    def reset_yaw(self):
+        q=list(self.ahrs.q); q[1]=0.0; q[3]=0.0
+        n=math.sqrt(sum(v*v for v in q))
+        self.ahrs.q=[v/n for v in q]
+
+    def reset_full(self):
+        self.ahrs.reset()
+
+    def stop(self):
+        self._running=False
+        try: self.sock.close()
+        except: pass
+
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# GUI  —  Glassmorphism Dark
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ── Palette ───────────────────────────────────────────────────────────────────
+BG        = "#0d0d14"
+BG2       = "#12111c"
+GLASS     = "#1e1b30"
+GLASS2    = "#252240"
+BORDER    = "#2e2b50"
+GLOW      = "#7c5cbf"
+GLOW2     = "#5b8abf"
+TEXT      = "#e8e6f5"
+SUBTEXT   = "#7a7898"
+DIM       = "#3a3860"
+GREEN     = "#3ddc84"
+ORANGE    = "#ffb347"
+RED       = "#ff5c6a"
+CYAN      = "#00d4ff"
+CARD_COLS = ["#7c5cbf", "#3a8fbf"]   # tracker accent colours
+
+import os, json as _json
+
+PROFILES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ds4_profiles.json")
+
+# ── Smoothing quaternion helper (SLERP) ───────────────────────────────────────
+def _slerp(q1, q2, t):
+    dot = sum(a*b for a,b in zip(q1,q2))
+    if dot < 0:
+        q2 = [-v for v in q2]; dot = -dot
+    dot = min(1.0, dot)
+    if dot > 0.9995:
+        r = [a + t*(b-a) for a,b in zip(q1,q2)]
+    else:
+        th = math.acos(dot)
+        s  = math.sin(th)
+        w1 = math.sin((1-t)*th)/s
+        w2 = math.sin(t*th)/s
+        r  = [w1*a + w2*b for a,b in zip(q1,q2)]
+    n = math.sqrt(sum(v*v for v in r))
+    return [v/n for v in r]
+
+
+def get_ds4_devices():
+    devs, seen = [], set()
+    for pid in [DS4_PRODUCT_V2, DS4_PRODUCT_V1]:
+        for info in hid.enumerate(DS4_VENDOR, pid):
+            p = info['path']
+            if p not in seen:
+                seen.add(p)
+                devs.append((p, f"{info['manufacturer_string']} {info['product_string']}"))
+    return devs
+
+
+# ── Rounded rectangle helper ──────────────────────────────────────────────────
+def _rrect(canvas, x1,y1,x2,y2, r=10, **kw):
+    pts = [x1+r,y1, x2-r,y1, x2,y1, x2,y1+r, x2,y2-r, x2,y2,
+           x2-r,y2, x1+r,y2, x1,y2, x1,y2-r, x1,y1+r, x1,y1]
+    return canvas.create_polygon(pts, smooth=True, **kw)
+
+
+# ── Cube3D widget ─────────────────────────────────────────────────────────────
+class Cube3D(tk.Canvas):
+    """Wireframe cube that rotates by quaternion."""
+    VERTS = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),
+             (-1,-1, 1),(1,-1, 1),(1,1, 1),(-1,1, 1)]
+    EDGES = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),
+             (0,4),(1,5),(2,6),(3,7)]
+    FACES = [(0,1,2,3),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(0,3,7,4)]
+
+    def __init__(self, parent, size=120, color=GLOW, **kw):
+        kw.pop('bg',None)
+        super().__init__(parent, width=size, height=size,
+                         bg=GLASS, highlightthickness=0, **kw)
+        self._sz = size; self._col = color
+        self._q  = [1.0,0.0,0.0,0.0]
+        self._sq = [1.0,0.0,0.0,0.0]   # smoothed
+        self._draw()
+
+    def set_quat(self, q):
+        self._q = list(q)
+
+    def _rotate_v(self, v, q):
+        w,x,y,z = q; vx,vy,vz = v
+        # qvq*
+        ix =  w*vx + y*vz - z*vy
+        iy =  w*vy + z*vx - x*vz
+        iz =  w*vz + x*vy - y*vx
+        iw = -x*vx - y*vy - z*vz
+        rx = iw*(-x) + ix*w  + iy*(-z) - iz*(-y)
+        ry = iw*(-y) - ix*(-z) + iy*w  + iz*(-x)
+        rz = iw*(-z) + ix*(-y) - iy*(-x) + iz*w
+        return rx, ry, rz
+
+    def _proj(self, v):
+        x,y,z = v; d = 4/(4+z)
+        cx = self._sz//2; cy = self._sz//2; sc = self._sz*0.28
+        return cx + x*d*sc, cy - y*d*sc
+
+    def _draw(self):
+        self.delete('all')
+        s = self._sq
+        proj = [self._proj(self._rotate_v(v, s)) for v in self.VERTS]
+
+        # draw back faces dimly
+        for f in self.FACES:
+            pts = []
+            for i in f: pts.extend(proj[i])
+            self.create_polygon(pts, fill=DIM, outline='', stipple='')
+
+        # edges
+        for a,b in self.EDGES:
+            ax,ay = proj[a]; bx,by = proj[b]
+            self.create_line(ax,ay,bx,by, fill=self._col, width=1)
+
+        # front vertices
+        for px,py in proj:
+            self.create_oval(px-2,py-2,px+2,py+2, fill=self._col, outline='')
+
+        # axis labels
+        self.create_text(self._sz-8, 8,  text="X", fill=RED,    font=('Segoe UI',7,'bold'))
+        self.create_text(8,          8,  text="Y", fill=GREEN,  font=('Segoe UI',7,'bold'))
+        self.create_text(8, self._sz-8,  text="Z", fill=CYAN,   font=('Segoe UI',7,'bold'))
+
+    def tick(self):
+        # SLERP smooth
+        self._sq = _slerp(self._sq, self._q, 0.12)
+        self._draw()
+        self.after(16, self.tick)   # ~60fps
+
+
+# ── Drift stat graph ─────────────────────────────────────────────────────────
+class DriftGraph(tk.Canvas):
+    W = 270; H = 55
+    MAX_PTS = 300   # 30 seconds at 10Hz
+
+    def __init__(self, parent, color=GLOW, **kw):
+        kw.pop('bg',None)
+        super().__init__(parent, width=self.W, height=self.H,
+                         bg=GLASS, highlightthickness=1,
+                         highlightbackground=BORDER, **kw)
+        self._col   = color
+        self._yaw   = deque(maxlen=self.MAX_PTS)
+        self._peak  = 0.0
+        self._total = 0.0
+
+    def push(self, yaw_deg):
+        if self._yaw:
+            delta = abs(yaw_deg - self._yaw[-1])
+            if delta > 180: delta = 360 - delta
+            self._total += delta
+            if delta > self._peak: self._peak = delta
+        self._yaw.append(yaw_deg)
+        self._redraw()
+
+    def reset(self):
+        self._yaw.clear(); self._peak=0.0; self._total=0.0; self._redraw()
+
+    def _redraw(self):
+        self.delete('all')
+        pts = list(self._yaw)
+        if len(pts) < 2:
+            self.create_text(self.W//2, self.H//2, text="нет данных",
+                             fill=SUBTEXT, font=('Segoe UI',8))
+            return
+        mn, mx = min(pts), max(pts)
+        rng = max(mx-mn, 1.0)
+        mid = self.H//2
+        self.create_line(0,mid,self.W,mid, fill=DIM, width=1)
+        coords = []
+        for i,v in enumerate(pts):
+            x = int(i * self.W / max(len(pts)-1,1))
+            y = int((1-(v-mn)/rng)*(self.H-8)+4)
+            coords.extend([x,y])
+        if len(coords)>=4:
+            self.create_line(coords, fill=self._col, width=2, smooth=True)
+        # stats overlay
+        self.create_text(4, 4,
+            text=f"peak Δ {self._peak:.2f}°  total {self._total:.1f}°",
+            fill=SUBTEXT, font=('Segoe UI',7), anchor='nw')
+
+
+# ── Oscillograph ─────────────────────────────────────────────────────────────
+class OscilloGraph(tk.Frame):
+    W = 270; H = 46
+
+    def __init__(self, parent, **kw):
+        kw.pop('bg',None)
+        super().__init__(parent, bg=GLASS, **kw)
+        self._c = tk.Canvas(self, width=self.W, height=self.H,
+                            bg=GLASS, highlightthickness=1,
+                            highlightbackground=BORDER)
+        self._c.pack()
+        self._data = {k: deque([0]*self.W, maxlen=self.W) for k in 'xyz'}
+        self._colors = {'x':RED,'y':GREEN,'z':CYAN}
+
+    def push(self, gx,gy,gz):
+        sc = 0.003
+        for k,v in zip('xyz',(gx,gy,gz)):
+            self._data[k].append(max(-1,min(1,v*sc)))
+        self._redraw()
+
+    def _redraw(self):
+        c = self._c; c.delete('all')
+        mid = self.H//2
+        c.create_line(0,mid,self.W,mid, fill=DIM, width=1)
+        for k,col in self._colors.items():
+            pts = list(self._data[k])
+            coords = []
+            for i,v in enumerate(pts):
+                coords.extend([i, mid-int(v*(mid-3))])
+            if len(coords)>=4:
+                c.create_line(coords, fill=col, width=1, smooth=True)
+
+
+# ── Dial ──────────────────────────────────────────────────────────────────────
+class Dial(tk.Canvas):
+    def __init__(self, parent, size=54, color=GLOW, **kw):
+        kw.pop('bg',None)
+        super().__init__(parent, width=size, height=size,
+                         bg=GLASS, highlightthickness=0, **kw)
+        self._s=size; self._col=color; self._val=0.0; self._draw()
+
+    def set(self, deg):
+        self._val=deg; self._draw()
+
+    def _draw(self):
+        self.delete('all')
+        s=self._s; c=s//2; r=c-6
+        # glow ring background
+        self.create_oval(6,6,s-6,s-6, outline=DIM, width=2)
+        # arc (approximate with line)
+        self.create_oval(6,6,s-6,s-6, outline=self._col, width=2)
+        ang = math.radians(-self._val+90)
+        x = c+r*0.62*math.cos(ang); y = c-r*0.62*math.sin(ang)
+        self.create_line(c,c,x,y, fill=self._col, width=2, capstyle='round')
+        self.create_oval(c-3,c-3,c+3,c+3, fill=self._col, outline='')
+        self.create_text(c,c+r*0.38, text=f"{self._val:.0f}°",
+                         fill=SUBTEXT, font=('Segoe UI',7))
+
+
+# ── Glass card frame ──────────────────────────────────────────────────────────
+class GlassFrame(tk.Frame):
+    def __init__(self, parent, **kw):
+        super().__init__(parent, bg=GLASS, bd=0, relief='flat',
+                         highlightthickness=1,
+                         highlightbackground=BORDER, **kw)
+
+
+# ── Controller Card ───────────────────────────────────────────────────────────
+class ControllerCard(tk.Frame):
+    def __init__(self, parent, index=0, **kw):
+        super().__init__(parent, bg=BG2, bd=0, **kw)
+        self.index      = index
+        self.color      = CARD_COLS[index]
+        self.ds4        = None
+        self.tracker    = None
+        self.other_card = None
+        # smoothed quat for display only
+        self._disp_q    = [1.0,0.0,0.0,0.0]
+        # drift tracking
+        self._drift_timer = 0
+        self._auto_calib_done = False
+        self._build()
+        self._tick()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build(self):
+        # accent top bar
+        tk.Frame(self, bg=self.color, height=3).pack(fill='x')
+
+        # ── HEADER ────────────────────────────────────────────────────────
+        hdr = tk.Frame(self, bg=GLASS2, padx=12, pady=8)
+        hdr.pack(fill='x')
+        self._dot_cv = tk.Canvas(hdr, width=10,height=10, bg=GLASS2, highlightthickness=0)
+        self._dot_cv.pack(side='left', padx=4)
+        self._dot = self._dot_cv.create_oval(1,1,9,9, fill=DIM, outline='')
+        tk.Label(hdr, text=f"Tracker {self.index+1}",
+                 bg=GLASS2, fg=TEXT, font=('Segoe UI',12,'bold')).pack(side='left')
+        self.ping_lbl = tk.Label(hdr, text="", bg=GLASS2, fg=SUBTEXT,
+                                 font=('Segoe UI',8))
+        self.ping_lbl.pack(side='right')
+
+        # ── DEVICE ────────────────────────────────────────────────────────
+        sec = self._section("Устройство")
+        self.dev_var  = tk.StringVar()
+        self.dev_menu = ttk.Combobox(sec, textvariable=self.dev_var,
+                                     state='readonly', width=30,
+                                     font=('Segoe UI',9))
+        self.dev_menu.pack(fill='x', pady=3)
+        self.refresh_devs()
+
+        bf = tk.Frame(sec, bg=GLASS)
+        bf.pack(fill='x', pady=2)
+        self.btn_conn = self._btn(bf, "▶  Connect", self._connect,
+                                  bg=self.color, fg='white', bold=True)
+        self.btn_conn.pack(side='left')
+        self.btn_disc = self._btn(bf, "■  Disconnect", self._disconnect)
+        self.btn_disc.pack(side='left', padx=6)
+        self.btn_disc.config(state='disabled')
+
+        # ── AUTO-CALIB toggle ─────────────────────────────────────────────
+        ac_f = tk.Frame(sec, bg=GLASS)
+        ac_f.pack(fill='x', pady=2)
+        self.auto_calib_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(ac_f, text="Авто-калибровка при подключении (10с)",
+                       variable=self.auto_calib_var,
+                       bg=GLASS, fg=SUBTEXT, selectcolor=GLASS2,
+                       activebackground=GLASS, activeforeground=TEXT,
+                       font=('Segoe UI',8)).pack(side='left')
+
+        # ── CALIBRATION ───────────────────────────────────────────────────
+        sec2 = self._section("Калибровка")
+        cb_row = tk.Frame(sec2, bg=GLASS)
+        cb_row.pack(fill='x', pady=2)
+        self._btn(cb_row, "3 сек",  lambda: self._calib(3)).pack(side='left')
+        self._btn(cb_row, "10 сек", lambda: self._calib(10)).pack(side='left', padx=6)
+        self.calib_status = tk.Label(sec2, text="—", bg=GLASS, fg=SUBTEXT,
+                                     font=('Segoe UI',8))
+        self.calib_status.pack(anchor='w')
+        self.calib_bar = tk.Canvas(sec2, height=4, bg=GLASS2,
+                                   highlightthickness=0)
+        self.calib_bar.pack(fill='x', pady=2)
+        self.calib_bar.bind('<Configure>', lambda e: self._draw_cbar(0))
+
+        # ── SLIDERS ───────────────────────────────────────────────────────
+        sec3 = self._section("Параметры")
+        self.smooth_var      = tk.DoubleVar(value=0.04)
+        self.beta_var        = tk.DoubleVar(value=0.08)
+        self.accel_alpha_var = tk.DoubleVar(value=0.07)
+        self.disp_smooth_var = tk.DoubleVar(value=0.15)
+        # sliders use grid inside sec3 — put them in a dedicated sub-frame
+        sl_inner = tk.Frame(sec3, bg=GLASS)
+        sl_inner.pack(fill='x')
+        self._slider(sl_inner, 0, "Сглаж. гиро",     self.smooth_var,      0.01,0.30, self._on_smooth)
+        self._slider(sl_inner, 1, "Beta Madgwick",    self.beta_var,        0.01,0.50, self._on_beta)
+        self._slider(sl_inner, 2, "Сглаж. акселя",    self.accel_alpha_var, 0.02,0.50, self._on_accel_alpha)
+        self._slider(sl_inner, 3, "Плавность (визуал)",self.disp_smooth_var,0.03,0.5,  lambda v: None)
+
+        # profiles row — separate frame, uses pack (no grid conflict)
+        pf = tk.Frame(sec3, bg=GLASS)
+        pf.pack(fill='x', pady=4)
+        tk.Label(pf, text="Профиль:", bg=GLASS, fg=SUBTEXT,
+                 font=('Segoe UI',8)).pack(side='left')
+        self._btn(pf, "💾 Сохранить", self._save_profile).pack(side='left', padx=4)
+        self._btn(pf, "📂 Загрузить", self._load_profile).pack(side='left')
+
+        # ── 3D CUBE ───────────────────────────────────────────────────────
+        sec4 = self._section("3D визуализация")
+        cube_row = tk.Frame(sec4, bg=GLASS)
+        cube_row.pack()
+        self.cube = Cube3D(cube_row, size=120, color=self.color)
+        self.cube.pack(side='left', padx=8, pady=4)
+
+        # dials next to cube
+        dials_f = tk.Frame(cube_row, bg=GLASS)
+        dials_f.pack(side='left', padx=4)
+        self._dials = {}
+        for lbl,col in zip(['Roll','Pitch','Yaw'],[RED,GREEN,CYAN]):
+            cf = tk.Frame(dials_f, bg=GLASS)
+            cf.pack()
+            d = Dial(cf, size=52, color=col)
+            d.pack()
+            tk.Label(cf, text=lbl, bg=GLASS, fg=SUBTEXT,
+                     font=('Segoe UI',7)).pack()
+            self._dials[lbl]=d
+
+        # ── OSCILLOGRAPH ──────────────────────────────────────────────────
+        sec5 = self._section("Гироскоп")
+        osc_hdr = tk.Frame(sec5, bg=GLASS)
+        osc_hdr.pack(fill='x')
+        tk.Label(osc_hdr, text="X", bg=GLASS, fg=RED,   font=('Segoe UI',8)).pack(side='left',padx=2)
+        tk.Label(osc_hdr, text="Y", bg=GLASS, fg=GREEN, font=('Segoe UI',8)).pack(side='left',padx=2)
+        tk.Label(osc_hdr, text="Z", bg=GLASS, fg=CYAN,  font=('Segoe UI',8)).pack(side='left',padx=2)
+        self.osc = OscilloGraph(sec5)
+        self.osc.pack(pady=3)
+
+        # ── DRIFT GRAPH ───────────────────────────────────────────────────
+        sec6 = self._section("Статистика дрифта (Yaw за сессию)")
+        self.drift_graph = DriftGraph(sec6, color=self.color)
+        self.drift_graph.pack(pady=3)
+        self._btn(sec6, "Сбросить статистику", self.drift_graph.reset).pack(anchor='w')
+
+        # ── STATUS ────────────────────────────────────────────────────────
+        self.status_lbl = tk.Label(self, text="Не подключён",
+                                   bg=BG2, fg=SUBTEXT, font=('Segoe UI',8))
+        self.status_lbl.pack(pady=5)
+
+        # start cube animation
+        self.cube.tick()
+
+    # ── widget helpers ────────────────────────────────────────────────────────
+    def _section(self, title):
+        outer = tk.Frame(self, bg=BG2, padx=8, pady=4)
+        outer.pack(fill='x')
+        tk.Label(outer, text=title.upper(), bg=BG2, fg=SUBTEXT,
+                 font=('Segoe UI',7,'bold')).pack(anchor='w', pady=2)
+        inner = GlassFrame(outer)
+        inner.pack(fill='x', padx=2, pady=2, ipady=6, ipadx=8)
+        return inner
+
+    def _btn(self, parent, text, cmd, bg=GLASS2, fg=TEXT, bold=False):
+        return tk.Button(parent, text=text, command=cmd,
+                         bg=bg, fg=fg, relief='flat', bd=0,
+                         padx=10, pady=4,
+                         font=('Segoe UI',9,'bold' if bold else 'normal'),
+                         activebackground=GLOW, activeforeground='white',
+                         cursor='hand2')
+
+    def _slider(self, parent, row, label, var, lo, hi, cmd):
+        tk.Label(parent, text=label, bg=GLASS, fg=SUBTEXT,
+                 font=('Segoe UI',8)).grid(row=row,column=0,sticky='w',pady=1)
+        vl = tk.Label(parent, text=f"{var.get():.2f}",
+                      bg=GLASS, fg=TEXT, font=('Segoe UI',8), width=4)
+        vl.grid(row=row, column=2, padx=4)
+        def _c(v, vl=vl, c=cmd):
+            vl.config(text=f"{float(v):.2f}"); c(v)
+        tk.Scale(parent, from_=lo, to=hi, resolution=0.01,
+                 variable=var, orient='horizontal',
+                 bg=GLASS, fg=TEXT, troughcolor=BORDER,
+                 highlightthickness=0, showvalue=False, length=150,
+                 command=_c).grid(row=row, column=1, padx=4)
+
+    # ── logic ─────────────────────────────────────────────────────────────────
+    def refresh_devs(self, *_):
+        devs = get_ds4_devices()
+        op = self.other_card.ds4.path if (self.other_card and self.other_card.ds4) else None
+        devs = [(p,n) for p,n in devs if p!=op]
+        if devs:
+            self._dev_paths = {n:p for p,n in devs}
+            self.dev_menu['values'] = list(self._dev_paths)
+            if self.dev_var.get() not in self._dev_paths:
+                self.dev_var.set(list(self._dev_paths)[0])
+        else:
+            self._dev_paths = {}
+            self.dev_menu['values'] = ['(DS4 не найден)']
+            self.dev_var.set('(DS4 не найден)')
+
+    def _connect(self):
+        name = self.dev_var.get()
+        if name not in getattr(self,'_dev_paths',{}):
+            self.status_lbl.config(text="DS4 не найден!", fg=RED); return
+        try:
+            self.ds4 = DS4Device(self._dev_paths[name], mac_suffix=self.index+1)
+            self.ds4.open()
+        except Exception as e:
+            self.status_lbl.config(text=f"Ошибка: {e}", fg=RED); return
+        self.ds4.ALPHA = self.smooth_var.get()
+        self.tracker = SlimeVRTracker(self.ds4, self.index)
+        self.tracker.ahrs.beta        = self.beta_var.get()
+        self.tracker.ahrs.accel_alpha = self.accel_alpha_var.get()
+        threading.Thread(target=self.ds4.read_loop, daemon=True).start()
+        threading.Thread(target=self.tracker.run,   daemon=True).start()
+        self.btn_conn.config(state='disabled')
+        self.btn_disc.config(state='normal')
+        self.status_lbl.config(text="Подключается...", fg=ORANGE)
+        if self.other_card: self.other_card.refresh_devs()
+        # auto calibration
+        if self.auto_calib_var.get():
+            self.after(500, lambda: self._calib(10, auto=True))
+
+    def _disconnect(self):
+        if self.tracker: self.tracker.stop()
+        if self.ds4:     self.ds4.close()
+        self.tracker=None; self.ds4=None
+        self.btn_conn.config(state='normal')
+        self.btn_disc.config(state='disabled')
+        self.status_lbl.config(text="Не подключён", fg=SUBTEXT)
+        self._dot_cv.itemconfig(self._dot, fill=DIM)
+        self.ping_lbl.config(text="")
+        self._auto_calib_done = False
+        if self.other_card: self.other_card.refresh_devs()
+
+    def _calib(self, secs, auto=False):
+        if not self.ds4:
+            self.status_lbl.config(text="Сначала подключи DS4!", fg=RED); return
+        prefix = "Авто-калибровка" if auto else "Калибровка"
+        self.calib_status.config(text=f"{prefix}: не трогай {secs}с...", fg=ORANGE)
+        def on_done():
+            if self.tracker:
+                self.tracker.ahrs.reset()
+                self.tracker.ahrs._accel_lp=[0.0,0.0,0.0]
+        def run():
+            self.ds4.calibrate(secs, on_done=on_done)
+            self.calib_status.config(text="✓ Готово", fg=GREEN)
+            self.drift_graph.reset()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _draw_cbar(self, pct):
+        c=self.calib_bar; c.delete('all')
+        w=c.winfo_width()
+        if w<2: return
+        c.create_rectangle(0,0,w,4, fill=GLASS2, outline='')
+        if pct>0:
+            c.create_rectangle(0,0,int(w*pct),4, fill=self.color, outline='')
+
+    def _on_smooth(self, v):
+        if self.ds4: self.ds4.ALPHA=float(v)
+    def _on_beta(self, v):
+        if self.tracker: self.tracker.ahrs.beta=float(v)
+    def _on_accel_alpha(self, v):
+        if self.tracker: self.tracker.ahrs.accel_alpha=float(v)
+
+    def _save_profile(self):
+        profiles = {}
+        try:
+            with open(PROFILES_FILE) as f: profiles=_json.load(f)
+        except: pass
+        profiles[f"tracker{self.index}"] = {
+            'smooth': self.smooth_var.get(),
+            'beta':   self.beta_var.get(),
+            'accel':  self.accel_alpha_var.get(),
+            'disp':   self.disp_smooth_var.get(),
+        }
+        with open(PROFILES_FILE,'w') as f: _json.dump(profiles,f,indent=2)
+        self.calib_status.config(text="✓ Профиль сохранён", fg=GREEN)
+
+    def _load_profile(self):
+        try:
+            with open(PROFILES_FILE) as f: profiles=_json.load(f)
+            p = profiles.get(f"tracker{self.index}",{})
+            if p:
+                self.smooth_var.set(p.get('smooth',0.04))
+                self.beta_var.set(p.get('beta',0.08))
+                self.accel_alpha_var.set(p.get('accel',0.07))
+                self.disp_smooth_var.set(p.get('disp',0.15))
+                self._on_smooth(self.smooth_var.get())
+                self._on_beta(self.beta_var.get())
+                self._on_accel_alpha(self.accel_alpha_var.get())
+                self.calib_status.config(text="✓ Профиль загружен", fg=GREEN)
+        except Exception as e:
+            self.calib_status.config(text=f"Ошибка загрузки: {e}", fg=RED)
+
+    # ── tick (100ms) ──────────────────────────────────────────────────────────
+    def _tick(self):
+        if self.ds4 and self.ds4.connected and self.tracker:
+            lat = self.tracker.latency_ms
+            dot_col = GREEN if lat<15 else ORANGE if lat<40 else RED
+            self._dot_cv.itemconfig(self._dot, fill=dot_col)
+            self.ping_lbl.config(text=f"ping {lat}ms", fg=dot_col)
+
+            # SLERP display smoothing
+            t = self.disp_smooth_var.get()
+            self._disp_q = _slerp(self._disp_q, list(self.tracker.quat), t)
+            w,x,y,z = self._disp_q
+
+            roll  = math.degrees(math.atan2(2*(w*x+y*z),1-2*(x*x+y*y)))
+            pitch = math.degrees(math.asin(max(-1,min(1,2*(w*y-z*x)))))
+            yaw   = math.degrees(math.atan2(2*(w*z+x*y),1-2*(y*y+z*z)))
+            self._dials['Roll'].set(roll)
+            self._dials['Pitch'].set(pitch)
+            self._dials['Yaw'].set(yaw)
+
+            # update cube with smoothed quat
+            self.cube.set_quat(self._disp_q)
+
+            # oscillograph
+            gx,gy,gz = self.ds4.gyro
+            self.osc.push(math.degrees(gx),math.degrees(gy),math.degrees(gz))
+
+            # drift graph every ~300ms
+            self._drift_timer += 1
+            if self._drift_timer >= 3:
+                self._drift_timer=0
+                self.drift_graph.push(yaw)
+
+            # calib progress bar
+            if self.ds4.calib_prog>0:
+                self._draw_cbar(self.ds4.calib_prog)
+
+            sv = self.tracker.connected
+            self.status_lbl.config(
+                text="● Connected to SlimeVR" if sv else "⏳ Waiting for SlimeVR...",
+                fg=GREEN if sv else ORANGE)
+
+        elif self.ds4 and not self.ds4.connected:
+            self.status_lbl.config(text="DS4 disconnected!", fg=RED)
+            self._dot_cv.itemconfig(self._dot, fill=RED)
+
+        self.after(100, self._tick)
+
+
+# ── App ───────────────────────────────────────────────────────────────────────
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("DS4 → SlimeVR  ·  Glass Edition")
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        self.minsize(780, 500)
+        self._phone_imu = PhoneIMU()
+        self._build()
+        self.after(400, self._refresh_devs)
+        # hotkeys
+        self.bind('<space>', lambda e: self._calib_all(10))
+        self.bind('<F5>',    lambda e: self._refresh_devs())
+
+    def _build(self):
+        # ── glow header ───────────────────────────────────────────────────
+        hdr = tk.Frame(self, bg=BG2, pady=0)
+        hdr.pack(fill='x')
+        accent = tk.Frame(hdr, bg=GLOW, height=2)
+        accent.pack(fill='x')
+        hdr_inner = tk.Frame(hdr, bg=BG2, padx=16, pady=10)
+        hdr_inner.pack(fill='x')
+
+        tk.Label(hdr_inner, text="⬡  DS4 → SlimeVR",
+                 bg=BG2, fg=TEXT, font=('Segoe UI',14,'bold')).pack(side='left')
+        tk.Label(hdr_inner, text="  Glass Edition",
+                 bg=BG2, fg=SUBTEXT, font=('Segoe UI',9)).pack(side='left')
+
+        hb = tk.Frame(hdr_inner, bg=BG2)
+        hb.pack(side='right')
+        for txt,cmd,bg in [
+            ("⟳",        self._refresh_devs, GLASS2),
+            ("▶▶ Все",   self._connect_all,  GLOW),
+            ("⚙ Калибровка 10с", lambda: self._calib_all(10), GLASS2),
+        ]:
+            tk.Button(hb, text=txt, command=cmd, bg=bg, fg=TEXT,
+                      relief='flat', padx=10, pady=5,
+                      font=('Segoe UI',9),
+                      activebackground=GLOW, activeforeground='white',
+                      cursor='hand2').pack(side='left', padx=2)
+
+        # hint
+        tk.Label(hdr_inner, text="Space = калибровка всех  |  F5 = обновить устройства",
+                 bg=BG2, fg=DIM, font=('Segoe UI',7)).pack(side='left', padx=16)
+
+        # ── scrollable cards area ─────────────────────────────────────────
+        cards_outer = tk.Frame(self, bg=BG)
+        cards_outer.pack(fill='both', expand=True)
+
+        canvas = tk.Canvas(cards_outer, bg=BG, highlightthickness=0)
+        canvas.pack(fill='both', expand=True)
+
+        cards = tk.Frame(canvas, bg=BG, padx=10, pady=10)
+        canvas.create_window((0,0), window=cards, anchor='nw')
+        cards.bind('<Configure>',
+                   lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+
+        # scroll with mousewheel anywhere in window
+        def _scroll(e):
+            canvas.yview_scroll(-1*(e.delta//120), 'units')
+        self.bind_all('<MouseWheel>', _scroll)
+
+        self.card0 = ControllerCard(cards, index=0)
+        self.card0.pack(side='left', padx=5, fill='y', anchor='n')
+        tk.Frame(cards, bg=BORDER, width=1).pack(side='left', fill='y', pady=10)
+        self.card1 = ControllerCard(cards, index=1)
+        self.card1.pack(side='left', padx=5, fill='y', anchor='n')
+
+        self.card0.other_card = self.card1
+        self.card1.other_card = self.card0
+
+        # ── phone panel ───────────────────────────────────────────────────
+        ph = GlassFrame(self)
+        ph.pack(fill='x', padx=10, pady=6)
+        ph_inner = tk.Frame(ph, bg=GLASS, padx=12, pady=8)
+        ph_inner.pack(fill='x')
+
+        row1 = tk.Frame(ph_inner, bg=GLASS)
+        row1.pack(fill='x')
+        tk.Label(row1, text="📱 Android Magnetometer  (yaw коррекция)",
+                 bg=GLASS, fg=TEXT, font=('Segoe UI',9,'bold')).pack(side='left')
+        self.phone_status = tk.Label(row1, text="● Не подключён",
+                                     bg=GLASS, fg=SUBTEXT, font=('Segoe UI',8))
+        self.phone_status.pack(side='right')
+
+        row2 = tk.Frame(ph_inner, bg=GLASS, pady=4)
+        row2.pack(fill='x')
+        tk.Label(row2, text="IP:", bg=GLASS, fg=SUBTEXT,
+                 font=('Segoe UI',9)).pack(side='left')
+        self.phone_ip_var = tk.StringVar(value="192.168.1.100")
+        tk.Entry(row2, textvariable=self.phone_ip_var, width=16,
+                 bg=GLASS2, fg=TEXT, insertbackground=TEXT,
+                 font=('Segoe UI',9), relief='flat').pack(side='left', padx=6)
+        for txt,cmd in [("Подключить",self._connect_phone),("✕",self._disconnect_phone)]:
+            tk.Button(row2, text=txt, command=cmd, bg=GLASS2, fg=TEXT,
+                      relief='flat', padx=8, pady=3,
+                      font=('Segoe UI',9), cursor='hand2',
+                      activebackground=GLOW, activeforeground='white').pack(side='left', padx=2)
+
+        if not HAS_WEBSOCKET:
+            tk.Label(ph_inner, text="pip install websocket-client",
+                     bg=GLASS, fg=ORANGE, font=('Segoe UI',8)).pack(anchor='w')
+
+        # ── footer ────────────────────────────────────────────────────────
+        tk.Label(self, text=f"SlimeVR  {SLIMEVR_HOST}:{SLIMEVR_PORT}  •  pip install hidapi",
+                 bg=BG, fg=DIM, font=('Segoe UI',7)).pack(pady=4)
+
+        self.after(500, self._phone_tick)
+
+    def _refresh_devs(self):
+        self.card0.refresh_devs(); self.card1.refresh_devs()
+    def _connect_all(self):
+        self.card0._connect(); self.card1._connect()
+    def _calib_all(self, s):
+        self.card0._calib(s); self.card1._calib(s)
+
+    def _connect_phone(self):
+        ip = self.phone_ip_var.get().strip()
+        if not ip: return
+        if not HAS_WEBSOCKET:
+            self.phone_status.config(text="● нет websocket-client", fg=RED); return
+        self._phone_imu.stop(); self._phone_imu = PhoneIMU()
+        self._phone_imu.start(ip)
+        self.phone_status.config(text="⏳ Подключается...", fg=ORANGE)
+        for c in [self.card0,self.card1]:
+            if c.tracker: c.tracker.phone = self._phone_imu
+
+    def _disconnect_phone(self):
+        self._phone_imu.stop()
+        for c in [self.card0,self.card1]:
+            if c.tracker: c.tracker.phone = None
+        self.phone_status.config(text="● Отключён", fg=SUBTEXT)
+
+    def _phone_tick(self):
+        if self._phone_imu.connected:
+            y = self._phone_imu.get_mag_yaw()
+            self.phone_status.config(
+                text=f"● {math.degrees(y):.1f}°" if y else "● ждём данных",
+                fg=GREEN)
+            for c in [self.card0,self.card1]:
+                if c.tracker and c.tracker.phone is None:
+                    c.tracker.phone = self._phone_imu
+        self.after(500, self._phone_tick)
+
+    def on_close(self):
+        self._phone_imu.stop()
+        for c in [self.card0,self.card1]:
+            if c.tracker: c.tracker.stop()
+            if c.ds4:     c.ds4.close()
+        self.destroy()
+
+
+if __name__=="__main__":
+    app=App()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
